@@ -1,0 +1,90 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: リポジトリをチェックアウト
+        uses: actions/checkout@v4
+
+      - name: Python をセットアップ
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 共通コアから Userscript と Android アセットを生成
+        run: python scripts/build.py
+
+      - name: JDK 17 をセットアップ
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Gradle をセットアップ
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+
+      - name: 固定署名鍵を配置（GitHub Secrets が設定されている場合）
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > android/app/debug.keystore
+            PASS="${KEYSTORE_PASS:-comfortabletact}"
+            DETECTED_ALIAS=$(keytool -list -keystore android/app/debug.keystore -storepass "$PASS" -storetype PKCS12 | grep -i "PrivateKeyEntry" | head -n 1 | cut -d',' -f1)
+            echo "検出されたエイリアス: $DETECTED_ALIAS"
+            if [ -n "$DETECTED_ALIAS" ]; then
+              echo "DETECTED_KEY_ALIAS=$DETECTED_ALIAS" >> "$GITHUB_ENV"
+            fi
+            echo "固定署名鍵を配置しました。"
+          else
+            echo "ANDROID_DEBUG_KEYSTORE_BASE64 が未設定のため一時デバッグ鍵でビルドします。"
+          fi
+
+      - name: Android Debug APK をビルド
+        working-directory: android
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS || env.DETECTED_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: gradle assembleDebug --no-daemon
+
+      - name: APK を成果物としてアップロード
+        uses: actions/upload-artifact@v4
+        with:
+          name: comfortable-tact-mobile-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+
+      - name: iOS 用 Userscript も成果物としてアップロード
+        uses: actions/upload-artifact@v4
+        with:
+          name: comfortable-tact-userscript
+          path: dist/comfortable-tact.user.js
+
+      - name: GitHub Release に最新 APK を自動公開（アプリ内アップデート用）
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VER=$(grep -oP 'versionName\s*=\s*"\K[^"]+' android/app/build.gradle.kts)
+          TAG="v${VER}"
+          cp android/app/build/outputs/apk/debug/app-debug.apk comfortable-tact-mobile.apk
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" comfortable-tact-mobile.apk dist/comfortable-tact.user.js --clobber
+          else
+            gh release create "$TAG" comfortable-tact-mobile.apk dist/comfortable-tact.user.js \
+              --title "Comfortable TACT Mobile ${TAG}" \
+              --notes "自動ビルドされた最新リリース (${TAG}) です。" \
+              --latest
+          fi

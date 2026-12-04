@@ -1,0 +1,19 @@
+# Android / Gradle
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/.idea/
+*.iml
+*.keystore
+*.jks
+*.p12
+*.pfx
+keystore_secret.txt
+release_files/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+__pycache__/
+*.pyc

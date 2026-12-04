@@ -1,0 +1,2027 @@
+/**
+ * Comfortable TACT Mobile - 共通コアロジック
+ *
+ * 対象: 東海国立大学機構 TACT (https://tact.ac.thers.ac.jp)
+ * 機能:
+ *  1. Sakai Direct API から各科目の課題 (assignment) と小テスト (sam_pub) を取得・キャッシュ
+ *  2. 締切の緊急度 (24h / 5日 / 14日 / それ以降) に応じて科目一覧の該当科目を色付け＆バッジ表示
+ *  3. モバイル最適化されたボトムシート型の課題・小テスト一覧表示 (完了チェック・フィルタ・科目ジャンプ対応)
+ */
+(function () {
+  "use strict";
+
+  // 二重実行ガード（Android WebView のリダイレクトや複数回インジェクション対策）
+  if (window.__COMFORTABLE_TACT_MOBILE_LOADED__) {
+    return;
+  }
+  window.__COMFORTABLE_TACT_MOBILE_LOADED__ = true;
+
+  // =========================================================
+  // 定数・設定
+  // =========================================================
+  const STORAGE_KEYS = {
+    CACHE: "ctm_cache_v3",
+    DONE: "ctm_done_v1",
+    SETTINGS: "ctm_settings_v1",
+  };
+
+  // サーバー負荷を抑えるためのキャッシュ有効時間 (Comfortable Sakai 準拠)
+  const CACHE_TTL_MS = {
+    ASSIGNMENT: 2 * 60 * 1000, // 課題: 2分
+    QUIZ: 10 * 60 * 1000,      // 小テスト: 10分
+    SITES: 15 * 60 * 1000,     // サイト一覧: 15分
+  };
+
+  // 締切までの残り時間による緊急度しきい値 (ミリ秒)
+  const URGENCY_THRESHOLDS = {
+    DANGER: 24 * 60 * 60 * 1000,       // 24時間以内
+    WARNING: 5 * 24 * 60 * 60 * 1000,  // 5日以内
+    SOON: 14 * 24 * 60 * 60 * 1000,    // 14日以内
+  };
+
+  const LEVEL_PRIORITY = {
+    danger: 4,
+    warning: 3,
+    soon: 2,
+    normal: 1,
+    none: 0,
+  };
+
+  // ビルド時に CSS が埋め込まれるプレースホルダ（単体実行時は外部 CSS を利用）
+  const INJECTED_CSS = "/*__CTM_INLINE_CSS__*/";
+
+  const DEFAULT_NOTIFY_SETTINGS = {
+    enabled: true,
+    notifyNewAssignments: true,
+    syncIntervalHours: 6, // デフォルト: 6時間おき
+    themeMode: "auto",    // auto | light | dark
+    offsetsMinutes: [1440, 180, 60], // デフォルト: 24時間前 / 3時間前 / 1時間前
+  };
+
+  const SYNC_INTERVAL_OPTIONS = [
+    { hours: 1, label: "1時間おき" },
+    { hours: 3, label: "3時間おき" },
+    { hours: 6, label: "6時間おき（初期設定）" },
+    { hours: 12, label: "12時間おき" },
+    { hours: 24, label: "24時間おき" },
+    { hours: 0, label: "オフ（定期同期しない）" },
+  ];
+
+  const PRESET_OFFSETS = [
+    { minutes: 4320, label: "3日前" },
+    { minutes: 1440, label: "24時間前" },
+    { minutes: 720, label: "12時間前" },
+    { minutes: 360, label: "6時間前" },
+    { minutes: 180, label: "3時間前" },
+    { minutes: 60, label: "1時間前" },
+    { minutes: 30, label: "30分前" },
+  ];
+
+  // =========================================================
+  // 状態管理
+  // =========================================================
+  const state = {
+    sites: {},         // { [siteId]: { id, title, url } }
+    tasks: [],         // [{ id, siteId, courseTitle, type, title, dueMs, url }]
+    toolUrlCache: {},  // { [siteId]: { assignment?: string, quiz?: string } }
+    doneMap: loadJSON(STORAGE_KEYS.DONE, {}),
+    notifySettings: loadNotifySettings(),
+    scheduledCount: 0,
+    updateInfo: null,  // { hasUpdate, currentVersion, latestVersion, downloadUrl, releaseNotes, errorMessage }
+    updateCheckedOnce: false,
+    updateStatusText: "",
+    selectedPdfFolder: "__ALL__",
+    editingPdfFolderId: null,
+    pdfSelectMode: false,
+    selectedPdfIds: {},
+    bulkMoveOpen: false,
+    activeTab: "all",  // all | assignment | quiz | done | pdfs | settings
+    lastUpdated: 0,
+    isLoading: false,
+    isOpen: false,
+  };
+
+  function loadNotifySettings() {
+    const saved = loadJSON(STORAGE_KEYS.SETTINGS, null);
+    if (!saved || !Array.isArray(saved.offsetsMinutes)) {
+      return {
+        enabled: DEFAULT_NOTIFY_SETTINGS.enabled,
+        notifyNewAssignments: DEFAULT_NOTIFY_SETTINGS.notifyNewAssignments,
+        syncIntervalHours: DEFAULT_NOTIFY_SETTINGS.syncIntervalHours,
+        themeMode: DEFAULT_NOTIFY_SETTINGS.themeMode,
+        offsetsMinutes: [...DEFAULT_NOTIFY_SETTINGS.offsetsMinutes],
+      };
+    }
+    const rawHours = Number(saved.syncIntervalHours);
+    const syncIntervalHours =
+      Number.isFinite(rawHours) && rawHours >= 0 ? rawHours : DEFAULT_NOTIFY_SETTINGS.syncIntervalHours;
+    const themeMode = ["auto", "light", "dark"].includes(saved.themeMode) ? saved.themeMode : "auto";
+    return {
+      enabled: saved.enabled !== false,
+      notifyNewAssignments: saved.notifyNewAssignments !== false,
+      syncIntervalHours,
+      themeMode,
+      offsetsMinutes: saved.offsetsMinutes
+        .map((n) => Number(n))
+        .filter((n) => Number.isFinite(n) && n > 0),
+    };
+  }
+
+  function applyTheme() {
+    const sheet = document.getElementById("ctm-sheet");
+    if (!sheet) return;
+    const mode = state.notifySettings.themeMode || "auto";
+    const prefersDark =
+      window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+    const isDark = mode === "dark" || (mode === "auto" && prefersDark);
+    sheet.classList.toggle("ctm-dark", isDark);
+  }
+
+  function hasNativeNotificationPermission() {
+    if (!window.AndroidTactBridge || typeof window.AndroidTactBridge.hasNotificationPermission !== "function") {
+      return true;
+    }
+    try {
+      return Boolean(window.AndroidTactBridge.hasNotificationPermission());
+    } catch (_) {
+      return true;
+    }
+  }
+
+  function createUpdateBannerIfNeeded() {
+    if (!window.AndroidTactBridge || !state.updateInfo || !state.updateInfo.hasUpdate) {
+      return null;
+    }
+    const info = state.updateInfo;
+    const banner = document.createElement("div");
+    banner.className = "ctm-update-banner";
+    banner.innerHTML = `
+      <p class="ctm-update-banner-title">🆕 新しいバージョン（v${info.latestVersion}）があります</p>
+      <p class="ctm-update-banner-desc">現在: v${info.currentVersion} → 最新: v${info.latestVersion}\nアプリ内でそのままダウンロードして上書き更新できます。</p>
+      <button type="button" class="ctm-primary-btn" id="ctm-install-update-btn">ダウンロードして更新</button>
+    `;
+    banner.querySelector("#ctm-install-update-btn").addEventListener("click", () => {
+      try {
+        window.AndroidTactBridge.downloadAndInstallUpdate(info.downloadUrl, info.latestVersion);
+      } catch (_) {
+        // 無視
+      }
+    });
+    return banner;
+  }
+
+  function createPermissionBannerIfNeeded() {
+    if (!window.AndroidTactBridge || hasNativeNotificationPermission()) {
+      return null;
+    }
+    const banner = document.createElement("div");
+    banner.className = "ctm-perm-banner";
+    banner.innerHTML = `
+      <p class="ctm-perm-banner-title">⚠️ 通知の権限がオフになっています</p>
+      <p class="ctm-perm-banner-desc">締切リマインドや新着課題の通知を受け取るには、アプリの通知権限を許可してください。</p>
+      <button type="button" class="ctm-warn-btn" id="ctm-request-perm-btn">通知を許可する</button>
+    `;
+    banner.querySelector("#ctm-request-perm-btn").addEventListener("click", () => {
+      try {
+        if (typeof window.AndroidTactBridge.requestOrOpenNotificationSettings === "function") {
+          window.AndroidTactBridge.requestOrOpenNotificationSettings();
+        }
+      } catch (_) {
+        // 無視
+      }
+    });
+    return banner;
+  }
+
+  function saveNotifySettings() {
+    saveJSON(STORAGE_KEYS.SETTINGS, state.notifySettings);
+  }
+
+  function formatOffsetLabel(minutes) {
+    if (minutes >= 1440 && minutes % 1440 === 0) return `${minutes / 1440}日前`;
+    if (minutes >= 60 && minutes % 60 === 0) return `${minutes / 60}時間前`;
+    return `${minutes}分前`;
+  }
+
+  // =========================================================
+  // ユーティリティ
+  // =========================================================
+  function loadJSON(key, fallback) {
+    try {
+      const raw = localStorage.getItem(key);
+      return raw ? JSON.parse(raw) : fallback;
+    } catch (_) {
+      return fallback;
+    }
+  }
+
+  function saveJSON(key, value) {
+    try {
+      localStorage.setItem(key, JSON.stringify(value));
+    } catch (_) {
+      // プライベートブラウジング等の容量制限は無視
+    }
+  }
+
+  function injectStyleIfNeeded() {
+    if (document.getElementById("ctm-inline-style")) return;
+    if (!INJECTED_CSS || INJECTED_CSS === "/*__CTM_INLINE_CSS__*/") return;
+    const style = document.createElement("style");
+    style.id = "ctm-inline-style";
+    style.textContent = INJECTED_CSS;
+    (document.head || document.documentElement).appendChild(style);
+  }
+
+  function getUrgencyLevel(dueMs, nowMs) {
+    if (!dueMs || Number.isNaN(dueMs)) return "normal";
+    const diff = dueMs - nowMs;
+    if (diff < 0) return "none";
+    if (diff <= URGENCY_THRESHOLDS.DANGER) return "danger";
+    if (diff <= URGENCY_THRESHOLDS.WARNING) return "warning";
+    if (diff <= URGENCY_THRESHOLDS.SOON) return "soon";
+    return "normal";
+  }
+
+  function formatRemaining(dueMs, nowMs) {
+    const diff = dueMs - nowMs;
+    if (diff <= 0) return "締切終了";
+    const minutes = Math.floor(diff / 60000);
+    if (minutes < 60) return `あと${minutes}分`;
+    const hours = Math.floor(minutes / 60);
+    if (hours < 24) return `あと${hours}時間`;
+    const days = Math.floor(hours / 24);
+    const remHours = hours % 24;
+    if (days < 7 && remHours > 0) return `あと${days}日${remHours}時間`;
+    return `あと${days}日`;
+  }
+
+  function formatDateTime(ms) {
+    const d = new Date(ms);
+    if (Number.isNaN(d.getTime())) return "日時不明";
+    const m = d.getMonth() + 1;
+    const day = d.getDate();
+    const w = ["日", "月", "火", "水", "木", "金", "土"][d.getDay()];
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mm = String(d.getMinutes()).padStart(2, "0");
+    return `${m}/${day}(${w}) ${hh}:${mm}`;
+  }
+
+  function parseSakaiTime(field) {
+    if (!field) return null;
+    if (typeof field === "number") {
+      // 秒単位 (10桁) かミリ秒単位 (13桁) かを判定
+      return field < 1e12 ? field * 1000 : field;
+    }
+    if (typeof field === "string") {
+      const parsed = Date.parse(field);
+      return Number.isNaN(parsed) ? null : parsed;
+    }
+    if (typeof field === "object") {
+      if (typeof field.time === "number") return field.time;
+      if (typeof field.epochSecond === "number") return field.epochSecond * 1000;
+      if (typeof field.display === "string") {
+        const parsed = Date.parse(field.display);
+        return Number.isNaN(parsed) ? null : parsed;
+      }
+    }
+    return null;
+  }
+
+  function extractSiteIdFromHref(href) {
+    if (!href) return null;
+    // 科目トップ (/portal/site/<siteId>) のみを対象にし、/tool/ や /page/ などのツールリンクを除外
+    const match = href.match(/\/portal\/site\/([^/?#]+)\/?(?:[?#].*)?$/);
+    if (!match) return null;
+    const id = decodeURIComponent(match[1]);
+    // ホーム (マイワークスペース) は除外
+    if (id.startsWith("~") || id === "!gateway") return null;
+    return id;
+  }
+
+  // =========================================================
+  // API 通信・データ取得 (モックフック対応)
+  // =========================================================
+  async function fetchJson(path) {
+    // ローカルテスト用モックが定義されていればそれを返す
+    if (typeof window.__CTM_MOCK_FETCH__ === "function") {
+      return window.__CTM_MOCK_FETCH__(path);
+    }
+    const res = await fetch(path, {
+      credentials: "same-origin",
+      headers: { Accept: "application/json" },
+    });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}: ${path}`);
+    }
+    return res.json();
+  }
+
+  // 同時実行数を制限して各サイトの小テストを取得するヘルパー
+  async function mapWithConcurrency(items, limit, worker) {
+    const results = [];
+    let index = 0;
+    async function run() {
+      while (index < items.length) {
+        const current = index++;
+        try {
+          const val = await worker(items[current]);
+          results.push(val);
+        } catch (_) {
+          // 個別サイトの権限エラー等はスキップ
+        }
+      }
+    }
+    const workers = Array.from({ length: Math.min(limit, items.length) }, run);
+    await Promise.all(workers);
+    return results;
+  }
+
+  // DOM 上から現在表示されている科目一覧を収集
+  function collectSitesFromDOM() {
+    const found = {};
+    const links = document.querySelectorAll('a[href*="/portal/site/"]');
+    links.forEach((a) => {
+      const href = a.getAttribute("href");
+      const siteId = extractSiteIdFromHref(href);
+      if (!siteId) return;
+      const title =
+        (a.getAttribute("title") || a.textContent || "")
+          .replace(/\s+/g, " ")
+          .trim();
+      if (!found[siteId] || (title && title.length > found[siteId].title.length)) {
+        found[siteId] = {
+          id: siteId,
+          title: title || siteId,
+          url: `${location.origin}/portal/site/${encodeURIComponent(siteId)}`,
+        };
+      }
+    });
+    return found;
+  }
+
+  async function fetchSites() {
+    const domSites = collectSitesFromDOM();
+    try {
+      const data = await fetchJson("/direct/site.json?_limit=200");
+      const list = data.site_collection || [];
+      list.forEach((s) => {
+        if (!s.id || s.id.startsWith("~")) return;
+        domSites[s.id] = {
+          id: s.id,
+          title: s.title || domSites[s.id]?.title || s.id,
+          url: `${location.origin}/portal/site/${encodeURIComponent(s.id)}`,
+        };
+      });
+    } catch (_) {
+      // 未ログイン時や API 制限時は DOM のみ利用
+    }
+    return domSites;
+  }
+
+  function isTaskDone(task) {
+    // ユーザーが手動でチェックを変更していればそちらを優先（再提出用に外すことも可能）
+    if (Object.prototype.hasOwnProperty.call(state.doneMap, task.id)) {
+      return Boolean(state.doneMap[task.id]);
+    }
+    return Boolean(task.autoSubmitted);
+  }
+
+  function extractSubmissionInfo(item) {
+    const subs = Array.isArray(item.submissions) ? item.submissions : [];
+    for (const sub of subs) {
+      if (!sub || sub.draft) continue;
+      const statusText = typeof sub.status === "string" ? sub.status : "";
+      if (
+        statusText.includes("開始されていません") ||
+        statusText.includes("Not Started") ||
+        statusText.includes("進行中") ||
+        statusText.includes("In Progress")
+      ) {
+        continue;
+      }
+      const hasDate =
+        (typeof sub.dateSubmittedEpochSeconds === "number" && sub.dateSubmittedEpochSeconds > 0) ||
+        (typeof sub.dateSubmitted === "string" && sub.dateSubmitted.trim().length > 0);
+      if (sub.userSubmission === true && hasDate) {
+        return {
+          autoSubmitted: true,
+          submittedDate: sub.dateSubmitted || "",
+        };
+      }
+    }
+    return { autoSubmitted: false, submittedDate: "" };
+  }
+
+  async function fetchAssignments(sitesMap) {
+    const tasks = [];
+    const now = Date.now();
+    try {
+      const data = await fetchJson("/direct/assignment/my.json");
+      const list = data.assignment_collection || [];
+      list.forEach((item) => {
+        if (item.draft) return;
+        const dueMs =
+          parseSakaiTime(item.dueTime) ||
+          parseSakaiTime(item.dueTimeString) ||
+          parseSakaiTime(item.closeTime);
+        if (!dueMs || dueMs < now) return;
+        const siteId = item.context || "";
+        const course = sitesMap[siteId];
+        const subInfo = extractSubmissionInfo(item);
+        tasks.push({
+          id: `asgn_${item.id || item.entityId || `${siteId}_${item.title}`}`,
+          siteId,
+          courseTitle: course ? course.title : siteId || "科目不明",
+          type: "assignment",
+          title: item.title || "無題の課題",
+          dueMs,
+          autoSubmitted: subInfo.autoSubmitted,
+          submittedDate: subInfo.submittedDate,
+          url: course
+            ? course.url
+            : `${location.origin}/portal/site/${encodeURIComponent(siteId)}`,
+        });
+      });
+    } catch (_) {
+      // フォールバック: サイトごとに個別取得
+      const siteIds = Object.keys(sitesMap);
+      const perSite = await mapWithConcurrency(siteIds, 4, async (siteId) => {
+        const data = await fetchJson(`/direct/assignment/site/${encodeURIComponent(siteId)}.json`);
+        return (data.assignment_collection || []).map((item) => ({ item, siteId }));
+      });
+      perSite.flat().forEach(({ item, siteId }) => {
+        if (item.draft) return;
+        const dueMs = parseSakaiTime(item.dueTime) || parseSakaiTime(item.dueTimeString);
+        if (!dueMs || dueMs < now) return;
+        const course = sitesMap[siteId];
+        const subInfo = extractSubmissionInfo(item);
+        tasks.push({
+          id: `asgn_${item.id || item.entityId || `${siteId}_${item.title}`}`,
+          siteId,
+          courseTitle: course ? course.title : siteId,
+          type: "assignment",
+          title: item.title || "無題の課題",
+          dueMs,
+          autoSubmitted: subInfo.autoSubmitted,
+          submittedDate: subInfo.submittedDate,
+          url: course ? course.url : `${location.origin}/portal/site/${encodeURIComponent(siteId)}`,
+        });
+      });
+    }
+    return tasks;
+  }
+
+  async function fetchQuizzes(sitesMap) {
+    const tasks = [];
+    const now = Date.now();
+    const siteIds = Object.keys(sitesMap);
+    if (siteIds.length === 0) return tasks;
+
+    const perSite = await mapWithConcurrency(siteIds, 4, async (siteId) => {
+      const data = await fetchJson(`/direct/sam_pub/context/${encodeURIComponent(siteId)}.json`);
+      return (data.sam_pub_collection || []).map((item) => ({ item, siteId }));
+    });
+
+    perSite.flat().forEach(({ item, siteId }) => {
+      const dueMs =
+        parseSakaiTime(item.dueDate) ||
+        parseSakaiTime(item.retractDate);
+      if (!dueMs || dueMs < now) return;
+      // 公開開始前の小テストは除外
+      const startMs = parseSakaiTime(item.startDate);
+      if (startMs && startMs > now) return;
+
+      const course = sitesMap[siteId];
+      tasks.push({
+        id: `quiz_${item.publishedAssessmentId || item.id || `${siteId}_${item.title}`}`,
+        siteId,
+        courseTitle: course ? course.title : siteId,
+        type: "quiz",
+        title: item.title || "無題の小テスト",
+        dueMs,
+        url: course ? course.url : `${location.origin}/portal/site/${encodeURIComponent(siteId)}`,
+      });
+    });
+
+    return tasks;
+  }
+
+  async function fetchCurrentUserId() {
+    if (typeof window.__CTM_MOCK_FETCH__ === "function") {
+      return "mock_user";
+    }
+    try {
+      const session = await fetchJson("/direct/session/current.json");
+      if (session && typeof session.userId === "string" && session.userId.trim().length > 0) {
+        return session.userId.trim();
+      }
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  async function loadAllData(forceRefresh = false) {
+    if (state.isLoading) return;
+    const now = Date.now();
+
+    // まずログイン状態を確認（未ログイン画面では取得もキャッシュ保存もしない）
+    const userId = await fetchCurrentUserId();
+    if (!userId) {
+      setStatusMessage("TACT にログインすると課題・小テストが自動で読み込まれます。");
+      applyAllUI();
+      return;
+    }
+
+    const cache = loadJSON(STORAGE_KEYS.CACHE, null);
+    const isSameUserCache = Boolean(cache && cache.userId === userId);
+
+    // 同一ユーザーのキャッシュが有効なら即座に反映
+    if (
+      !forceRefresh &&
+      isSameUserCache &&
+      cache.sites &&
+      Object.keys(cache.sites).length > 0 &&
+      Array.isArray(cache.assignments) &&
+      Array.isArray(cache.quizzes) &&
+      now - cache.assignmentFetchedAt < CACHE_TTL_MS.ASSIGNMENT &&
+      now - cache.quizFetchedAt < CACHE_TTL_MS.QUIZ
+    ) {
+      state.sites = { ...cache.sites, ...collectSitesFromDOM() };
+      state.tasks = mergeAndSortTasks(cache.assignments, cache.quizzes);
+      state.lastUpdated = Math.max(cache.assignmentFetchedAt, cache.quizFetchedAt);
+      setStatusMessage("");
+      applyAllUI();
+      return;
+    }
+
+    state.isLoading = true;
+    setStatusMessage("TACT から課題・小テストを取得しています...");
+
+    try {
+      const hasCachedSites = isSameUserCache && cache.sites && Object.keys(cache.sites).length > 0;
+      const needSites =
+        forceRefresh || !hasCachedSites || now - (cache.sitesFetchedAt || 0) >= CACHE_TTL_MS.SITES;
+      const sites = needSites ? await fetchSites() : { ...cache.sites, ...collectSitesFromDOM() };
+      const sitesFetchedAt = needSites ? now : cache.sitesFetchedAt;
+
+      const needAssignments =
+        forceRefresh || !hasCachedSites || now - (cache.assignmentFetchedAt || 0) >= CACHE_TTL_MS.ASSIGNMENT;
+      const assignments = needAssignments ? await fetchAssignments(sites) : cache.assignments;
+      const assignmentFetchedAt = needAssignments ? now : cache.assignmentFetchedAt;
+
+      const needQuizzes =
+        forceRefresh || !hasCachedSites || now - (cache.quizFetchedAt || 0) >= CACHE_TTL_MS.QUIZ;
+      const quizzes = needQuizzes ? await fetchQuizzes(sites) : cache.quizzes;
+      const quizFetchedAt = needQuizzes ? now : cache.quizFetchedAt;
+
+      state.sites = sites;
+      state.tasks = mergeAndSortTasks(assignments, quizzes);
+      state.lastUpdated = now;
+
+      saveJSON(STORAGE_KEYS.CACHE, {
+        userId,
+        sites,
+        assignments,
+        quizzes,
+        sitesFetchedAt,
+        assignmentFetchedAt,
+        quizFetchedAt,
+      });
+      setStatusMessage("");
+    } catch (err) {
+      console.warn("[Comfortable TACT Mobile] 取得エラー:", err);
+      setStatusMessage("データ取得に失敗しました。右上の「更新」を押してください。");
+    } finally {
+      state.isLoading = false;
+      applyAllUI();
+    }
+  }
+
+  function mergeAndSortTasks(assignments, quizzes) {
+    const map = new Map();
+    [...assignments, ...quizzes].forEach((t) => {
+      map.set(t.id, t);
+    });
+    return Array.from(map.values()).sort((a, b) => a.dueMs - b.dueMs);
+  }
+
+  // =========================================================
+  // 科目一覧への色付け処理 (レスポンシブ / モバイル対応)
+  // =========================================================
+  function computeSiteUrgencyMap() {
+    const now = Date.now();
+    const map = {}; // { [siteId]: { level, nearestDueMs, count } }
+
+    state.tasks.forEach((task) => {
+      if (isTaskDone(task)) return;
+      const level = getUrgencyLevel(task.dueMs, now);
+      if (level === "none") return;
+
+      const prev = map[task.siteId];
+      if (!prev) {
+        map[task.siteId] = { level, nearestDueMs: task.dueMs, count: 1 };
+      } else {
+        prev.count += 1;
+        if (task.dueMs < prev.nearestDueMs) {
+          prev.nearestDueMs = task.dueMs;
+          prev.level = level;
+        } else if (LEVEL_PRIORITY[level] > LEVEL_PRIORITY[prev.level]) {
+          prev.level = level;
+        }
+      }
+    });
+
+    return map;
+  }
+
+  function highlightCourseLists() {
+    const urgencyMap = computeSiteUrgencyMap();
+    const now = Date.now();
+
+    // Sakai モバイル / PC 両方の科目一覧リンクを幅広く対象にする
+    const selectors = [
+      '.Mrphs-sitesNav__menuitem a[href*="/portal/site/"]',
+      '.fav-sites-entry a[href*="/portal/site/"]',
+      '#selectSiteModal a[href*="/portal/site/"]',
+      '#otherSitesCategorWrap a[href*="/portal/site/"]',
+      '.site-list a[href*="/portal/site/"]',
+      '.otherSitesCategorList a[href*="/portal/site/"]',
+      '[data-ctm-course-list] a[href*="/portal/site/"]',
+    ];
+
+    const links = document.querySelectorAll(selectors.join(","));
+    links.forEach((link) => {
+      // ボトムシート内のリンクは除外
+      if (link.closest("#ctm-sheet")) return;
+
+      // ツールメニュー（カレンダー・授業資料・フォーラム等）のリンクは除外し、科目トップのみ対象にする
+      const href = link.getAttribute("href");
+      const siteId = extractSiteIdFromHref(href);
+      if (!siteId) return;
+
+      // 色付け対象のコンテナ（li 要素があれば li、なければ a 自身）
+      const container =
+        link.closest("li.fav-sites-entry, li.Mrphs-sitesNav__menuitem, li.otherSitesCategorList__item, li") ||
+        link;
+
+      // 既存クラスを一旦クリア
+      container.classList.remove(
+        "ctm-course-highlighted",
+        "ctm-course-danger",
+        "ctm-course-warning",
+        "ctm-course-soon",
+        "ctm-course-normal"
+      );
+
+      // 既存バッジを削除
+      const oldBadge = link.querySelector(".ctm-course-badge");
+      if (oldBadge) oldBadge.remove();
+
+      const info = urgencyMap[siteId];
+      if (!info) return;
+
+      container.classList.add("ctm-course-highlighted", `ctm-course-${info.level}`);
+
+      const badge = document.createElement("span");
+      badge.className = `ctm-course-badge ctm-level-${info.level}`;
+      badge.textContent = `${formatRemaining(info.nearestDueMs, now)} (${info.count})`;
+      link.appendChild(badge);
+    });
+  }
+
+  // =========================================================
+  // ボトムシート & FAB UI
+  // =========================================================
+  function ensureUI() {
+    if (document.getElementById("ctm-fab")) return;
+
+    // 1. フローティングボタン (FAB)
+    const fab = document.createElement("button");
+    fab.id = "ctm-fab";
+    fab.type = "button";
+    fab.setAttribute("aria-label", "課題・小テスト一覧を開く");
+    fab.innerHTML = `<span>課題一覧</span><span id="ctm-fab-count">0</span>`;
+    fab.addEventListener("click", () => toggleSheet(true));
+    document.body.appendChild(fab);
+
+    // 2. 背景オーバーレイ
+    const backdrop = document.createElement("div");
+    backdrop.id = "ctm-backdrop";
+    backdrop.addEventListener("click", () => toggleSheet(false));
+    document.body.appendChild(backdrop);
+
+    // 3. ボトムシート本体
+    const sheet = document.createElement("section");
+    sheet.id = "ctm-sheet";
+    sheet.setAttribute("role", "dialog");
+    sheet.setAttribute("aria-label", "TACT 課題・小テスト一覧");
+    sheet.innerHTML = `
+      <div class="ctm-sheet-handle"></div>
+      <div class="ctm-sheet-header">
+        <div class="ctm-sheet-title-wrap">
+          <h2 class="ctm-sheet-title">課題・小テスト一覧</h2>
+          <span class="ctm-sheet-updated" id="ctm-updated-label">読み込み待機中</span>
+        </div>
+        <div class="ctm-header-actions">
+          ${window.AndroidTactBridge ? '<button type="button" class="ctm-icon-btn" id="ctm-notify-test-btn">🔔テスト</button>' : ""}
+          <button type="button" class="ctm-icon-btn" id="ctm-refresh-btn">更新</button>
+          <button type="button" class="ctm-icon-btn" id="ctm-close-btn">閉じる</button>
+        </div>
+      </div>
+      <div class="ctm-status-bar" id="ctm-status-bar"></div>
+      <div class="ctm-tabs" id="ctm-tabs">
+        <button type="button" class="ctm-tab ctm-active" data-tab="all">すべて</button>
+        <button type="button" class="ctm-tab" data-tab="assignment">課題</button>
+        <button type="button" class="ctm-tab" data-tab="quiz">小テスト</button>
+        <button type="button" class="ctm-tab" data-tab="done">完了済み</button>
+        ${window.AndroidTactBridge ? '<button type="button" class="ctm-tab" data-tab="pdfs">📚資料</button>' : ""}
+        <button type="button" class="ctm-tab" data-tab="settings">⚙️設定</button>
+      </div>
+      <div class="ctm-list" id="ctm-list"></div>
+    `;
+    document.body.appendChild(sheet);
+
+    // イベント登録
+    document.getElementById("ctm-close-btn").addEventListener("click", () => toggleSheet(false));
+    document.getElementById("ctm-refresh-btn").addEventListener("click", () => loadAllData(true));
+    const notifyTestBtn = document.getElementById("ctm-notify-test-btn");
+    if (notifyTestBtn && window.AndroidTactBridge) {
+      notifyTestBtn.addEventListener("click", () => {
+        try {
+          window.AndroidTactBridge.sendTestNotification();
+        } catch (_) {
+          // 無視
+        }
+      });
+    }
+    document.getElementById("ctm-tabs").addEventListener("click", (e) => {
+      const btn = e.target.closest(".ctm-tab");
+      if (!btn) return;
+      state.activeTab = btn.getAttribute("data-tab");
+      document.querySelectorAll(".ctm-tab").forEach((el) => {
+        el.classList.toggle("ctm-active", el === btn);
+      });
+      renderTaskList();
+    });
+  }
+
+  function toggleSheet(open) {
+    state.isOpen = open;
+    const backdrop = document.getElementById("ctm-backdrop");
+    const sheet = document.getElementById("ctm-sheet");
+    if (!backdrop || !sheet) return;
+    backdrop.classList.toggle("ctm-open", open);
+    sheet.classList.toggle("ctm-open", open);
+    if (open) {
+      renderTaskList();
+    }
+  }
+
+  function setStatusMessage(msg) {
+    const bar = document.getElementById("ctm-status-bar");
+    if (!bar) return;
+    bar.textContent = msg;
+    bar.classList.toggle("ctm-visible", Boolean(msg));
+  }
+
+  function updateFab() {
+    const fab = document.getElementById("ctm-fab");
+    const countEl = document.getElementById("ctm-fab-count");
+    if (!fab || !countEl) return;
+
+    const now = Date.now();
+    const pending = state.tasks.filter((t) => !isTaskDone(t) && t.dueMs > now);
+    countEl.textContent = String(pending.length);
+
+    fab.classList.remove("ctm-fab-danger", "ctm-fab-warning");
+    if (pending.length > 0) {
+      const topLevel = getUrgencyLevel(pending[0].dueMs, now);
+      if (topLevel === "danger") fab.classList.add("ctm-fab-danger");
+      else if (topLevel === "warning") fab.classList.add("ctm-fab-warning");
+    }
+  }
+
+  async function resolveToolUrl(siteId, taskType, fallbackUrl) {
+    if (!siteId) return fallbackUrl;
+    const cached = state.toolUrlCache[siteId];
+    if (cached && cached[taskType]) {
+      return cached[taskType];
+    }
+
+    // 1. まず現在ページの DOM（科目展開メニュー等）からツールリンクを探す
+    const encodedId = encodeURIComponent(siteId);
+    const domLinks = document.querySelectorAll(
+      `a[href*="/portal/site/${siteId}/tool/"], a[href*="/portal/site/${siteId}/page/"], a[href*="/portal/site/${encodedId}/tool/"], a[href*="/portal/site/${encodedId}/page/"]`
+    );
+    for (const a of domLinks) {
+      const text = (a.textContent || "").trim();
+      const href = a.getAttribute("href");
+      if (!href) continue;
+      if (taskType === "assignment" && (text === "課題" || text.includes("課題") || /assignment/i.test(text))) {
+        state.toolUrlCache[siteId] = { ...(state.toolUrlCache[siteId] || {}), assignment: href };
+        return href;
+      }
+      if (taskType === "quiz" && (text === "小テスト" || text.includes("テスト") || text.includes("クイズ") || /test|quiz/i.test(text))) {
+        state.toolUrlCache[siteId] = { ...(state.toolUrlCache[siteId] || {}), quiz: href };
+        return href;
+      }
+    }
+
+    // 2. DOM にない場合は Sakai API (/direct/site/<siteId>/pages.json) からツールページ URL を取得
+    try {
+      const pages = await fetchJson(`/direct/site/${encodedId}/pages.json`);
+      if (Array.isArray(pages)) {
+        const result = { ...(state.toolUrlCache[siteId] || {}) };
+        for (const page of pages) {
+          const pageUrl =
+            page.url ||
+            (page.id ? `${location.origin}/portal/site/${encodedId}/page/${encodeURIComponent(page.id)}` : null);
+          if (!pageUrl) continue;
+          const tools = Array.isArray(page.tools) ? page.tools : [];
+          const toolIds = tools.map((t) => String(t.toolId || "").toLowerCase());
+          const pageTitle = String(page.title || "");
+
+          if (
+            !result.assignment &&
+            (toolIds.some((id) => id.includes("assignment")) ||
+              pageTitle.includes("課題") ||
+              /assignment/i.test(pageTitle))
+          ) {
+            result.assignment = pageUrl;
+          }
+          if (
+            !result.quiz &&
+            (toolIds.some((id) => id.includes("samigo")) ||
+              pageTitle.includes("小テスト") ||
+              pageTitle.includes("テスト") ||
+              /test|quiz/i.test(pageTitle))
+          ) {
+            result.quiz = pageUrl;
+          }
+        }
+        state.toolUrlCache[siteId] = result;
+        if (result[taskType]) {
+          return result[taskType];
+        }
+      }
+    } catch (_) {
+      // API 未対応・通信エラー時は科目トップへフォールバック
+    }
+
+    return fallbackUrl;
+  }
+
+  function renderTaskList() {
+    const listEl = document.getElementById("ctm-list");
+    const updatedEl = document.getElementById("ctm-updated-label");
+    if (!listEl) return;
+
+    if (updatedEl && state.lastUpdated) {
+      updatedEl.textContent = `最終更新: ${formatDateTime(state.lastUpdated)}`;
+    }
+
+    if (state.activeTab === "settings") {
+      renderNotifySettings(listEl);
+      return;
+    }
+
+    if (state.activeTab === "pdfs") {
+      renderFavoritePdfs(listEl);
+      return;
+    }
+
+    const now = Date.now();
+    const filtered = state.tasks.filter((task) => {
+      const isDone = isTaskDone(task);
+      if (state.activeTab === "done") return isDone;
+      if (isDone) return false;
+      if (state.activeTab === "assignment") return task.type === "assignment";
+      if (state.activeTab === "quiz") return task.type === "quiz";
+      return true;
+    });
+
+    listEl.innerHTML = "";
+    const topUpdateBanner = createUpdateBannerIfNeeded();
+    if (topUpdateBanner) {
+      listEl.appendChild(topUpdateBanner);
+    }
+    const topPermBanner = createPermissionBannerIfNeeded();
+    if (topPermBanner && (state.notifySettings.enabled || state.notifySettings.notifyNewAssignments)) {
+      listEl.appendChild(topPermBanner);
+    }
+
+    if (filtered.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "ctm-empty";
+      empty.textContent = state.isLoading
+        ? "読み込み中です..."
+        : state.activeTab === "done"
+          ? "完了済みのタスクはまだありません。"
+          : "締切前の課題・小テストはありません 🎉";
+      listEl.appendChild(empty);
+      return;
+    }
+
+    filtered.forEach((task) => {
+      const isDone = isTaskDone(task);
+      const level = getUrgencyLevel(task.dueMs, now);
+
+      const card = document.createElement("div");
+      card.className = `ctm-card ctm-level-${level}${isDone ? " ctm-card-done" : ""}`;
+
+      const check = document.createElement("input");
+      check.type = "checkbox";
+      check.className = "ctm-check";
+      check.checked = isDone;
+      check.setAttribute("aria-label", `${task.title} を完了にする`);
+      check.addEventListener("change", () => {
+        if (check.checked === Boolean(task.autoSubmitted)) {
+          delete state.doneMap[task.id];
+        } else {
+          state.doneMap[task.id] = check.checked;
+        }
+        saveJSON(STORAGE_KEYS.DONE, state.doneMap);
+        applyAllUI();
+      });
+
+      const body = document.createElement("div");
+      body.className = "ctm-card-body";
+
+      const meta = document.createElement("div");
+      meta.className = "ctm-card-meta";
+
+      const typePill = document.createElement("span");
+      typePill.className = `ctm-type-pill${task.type === "quiz" ? " ctm-type-quiz" : ""}`;
+      typePill.textContent = task.type === "quiz" ? "小テスト" : "課題";
+      meta.appendChild(typePill);
+
+      if (task.autoSubmitted) {
+        const subPill = document.createElement("span");
+        subPill.className = "ctm-type-pill ctm-type-submitted";
+        subPill.textContent = "提出済";
+        meta.appendChild(subPill);
+      }
+
+      const courseName = document.createElement("span");
+      courseName.className = "ctm-course-name";
+      courseName.textContent = task.courseTitle;
+      meta.appendChild(courseName);
+
+      const titleLink = document.createElement("a");
+      titleLink.className = "ctm-task-title";
+      titleLink.href = task.url;
+      titleLink.textContent = task.title;
+      titleLink.addEventListener("click", async (e) => {
+        e.preventDefault();
+        toggleSheet(false);
+        const destUrl = await resolveToolUrl(task.siteId, task.type, task.url);
+        location.href = destUrl;
+      });
+
+      const dueRow = document.createElement("div");
+      dueRow.className = "ctm-due-row";
+
+      const dueDate = document.createElement("span");
+      dueDate.className = "ctm-due-date";
+      dueDate.textContent = task.autoSubmitted && task.submittedDate
+        ? `提出: ${task.submittedDate} / 締切: ${formatDateTime(task.dueMs)}`
+        : `締切: ${formatDateTime(task.dueMs)}`;
+
+      const remain = document.createElement("span");
+      remain.className = `ctm-remain ctm-level-${level}`;
+      remain.textContent = formatRemaining(task.dueMs, now);
+
+      dueRow.appendChild(dueDate);
+      dueRow.appendChild(remain);
+
+      body.appendChild(meta);
+      body.appendChild(titleLink);
+      body.appendChild(dueRow);
+
+      card.appendChild(check);
+      card.appendChild(body);
+      listEl.appendChild(card);
+    });
+  }
+
+  function formatFileSize(bytes) {
+    if (!bytes || bytes <= 0) return "";
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  function renderFavoritePdfs(container) {
+    container.innerHTML = "";
+    if (!window.AndroidTactBridge || typeof window.AndroidTactBridge.getFavoritePdfs !== "function") {
+      container.innerHTML = `<div class="ctm-empty">この機能は Android アプリ内で利用できます。</div>`;
+      return;
+    }
+
+    let list = [];
+    try {
+      list = JSON.parse(window.AndroidTactBridge.getFavoritePdfs() || "[]");
+    } catch (_) {
+      list = [];
+    }
+
+    if (!Array.isArray(list) || list.length === 0) {
+      container.innerHTML = `<div class="ctm-empty">お気に入り保存した PDF 資料はまだありません。<br>PDF ビューア右上の「☆」を押すと、講義ごとのフォルダへ自動保存されます。</div>`;
+      return;
+    }
+
+    // フォルダごとの件数を集計
+    const folderCounts = new Map();
+    list.forEach((item) => {
+      const folder = (item.folderName || "未分類").trim() || "未分類";
+      folderCounts.set(folder, (folderCounts.get(folder) || 0) + 1);
+    });
+    const folderNames = Array.from(folderCounts.keys()).sort((a, b) => {
+      if (a === "未分類") return 1;
+      if (b === "未分類") return -1;
+      return a.localeCompare(b, "ja");
+    });
+
+    if (state.selectedPdfFolder !== "__ALL__" && !folderCounts.has(state.selectedPdfFolder)) {
+      state.selectedPdfFolder = "__ALL__";
+    }
+
+    // 上部フォルダ絞り込みチップ
+    const folderBar = document.createElement("div");
+    folderBar.className = "ctm-folder-bar";
+
+    const allChip = document.createElement("button");
+    allChip.type = "button";
+    allChip.className = `ctm-chip${state.selectedPdfFolder === "__ALL__" ? " ctm-chip-on" : ""}`;
+    allChip.textContent = `すべて (${list.length})`;
+    allChip.addEventListener("click", () => {
+      state.selectedPdfFolder = "__ALL__";
+      state.editingPdfFolderId = null;
+      renderFavoritePdfs(container);
+    });
+    folderBar.appendChild(allChip);
+
+    folderNames.forEach((fname) => {
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = `ctm-chip${state.selectedPdfFolder === fname ? " ctm-chip-on" : ""}`;
+      chip.textContent = `📁 ${fname} (${folderCounts.get(fname)})`;
+      chip.addEventListener("click", () => {
+        state.selectedPdfFolder = fname;
+        state.editingPdfFolderId = null;
+        renderFavoritePdfs(container);
+      });
+      folderBar.appendChild(chip);
+    });
+    container.appendChild(folderBar);
+
+    // 移動先の候補リスト（既存フォルダ＋現在受講中の講義名）
+    const candidateFolders = Array.from(
+      new Set([
+        ...folderNames,
+        ...Object.values(state.sites).map((s) => s.title).filter(Boolean),
+        "未分類",
+      ])
+    ).sort((a, b) => (a === "未分類" ? 1 : b === "未分類" ? -1 : a.localeCompare(b, "ja")));
+
+    const targetFolders =
+      state.selectedPdfFolder === "__ALL__" ? folderNames : [state.selectedPdfFolder];
+
+    // 現在表示対象の資料一覧を算出（一括選択用）
+    const visibleItems = list.filter((it) => {
+      const f = (it.folderName || "未分類").trim() || "未分類";
+      return targetFolders.includes(f);
+    });
+
+    // すでに存在しない ID を選択状態から掃除
+    const validIdSet = new Set(list.map((it) => it.id));
+    Object.keys(state.selectedPdfIds).forEach((id) => {
+      if (!validIdSet.has(id)) delete state.selectedPdfIds[id];
+    });
+
+    const selectedIds = Object.keys(state.selectedPdfIds).filter((id) => state.selectedPdfIds[id]);
+    const allVisibleSelected =
+      visibleItems.length > 0 && visibleItems.every((it) => Boolean(state.selectedPdfIds[it.id]));
+
+    // 一括操作ツールバー
+    const bulkBar = document.createElement("div");
+    bulkBar.className = "ctm-bulk-bar";
+
+    if (!state.pdfSelectMode) {
+      const left = document.createElement("span");
+      left.className = "ctm-settings-desc";
+      left.textContent = `表示中: ${visibleItems.length}件`;
+
+      const enterSelectBtn = document.createElement("button");
+      enterSelectBtn.type = "button";
+      enterSelectBtn.className = "ctm-icon-btn";
+      enterSelectBtn.textContent = "☑ 選択";
+      enterSelectBtn.addEventListener("click", () => {
+        state.pdfSelectMode = true;
+        state.editingPdfFolderId = null;
+        state.bulkMoveOpen = false;
+        renderFavoritePdfs(container);
+      });
+
+      bulkBar.appendChild(left);
+      bulkBar.appendChild(enterSelectBtn);
+    } else {
+      const leftGroup = document.createElement("div");
+      leftGroup.className = "ctm-bulk-group";
+
+      const toggleAllBtn = document.createElement("button");
+      toggleAllBtn.type = "button";
+      toggleAllBtn.className = "ctm-icon-btn";
+      toggleAllBtn.textContent = allVisibleSelected ? "全解除" : "すべて選択";
+      toggleAllBtn.addEventListener("click", () => {
+        if (allVisibleSelected) {
+          visibleItems.forEach((it) => {
+            delete state.selectedPdfIds[it.id];
+          });
+        } else {
+          visibleItems.forEach((it) => {
+            state.selectedPdfIds[it.id] = true;
+          });
+        }
+        renderFavoritePdfs(container);
+      });
+
+      const countSpan = document.createElement("span");
+      countSpan.className = "ctm-bulk-count";
+      countSpan.textContent = `${selectedIds.length}件選択`;
+
+      leftGroup.appendChild(toggleAllBtn);
+      leftGroup.appendChild(countSpan);
+
+      const rightGroup = document.createElement("div");
+      rightGroup.className = "ctm-bulk-group";
+
+      const bulkMoveBtn = document.createElement("button");
+      bulkMoveBtn.type = "button";
+      bulkMoveBtn.className = "ctm-primary-btn";
+      bulkMoveBtn.textContent = "📁移動";
+      bulkMoveBtn.disabled = selectedIds.length === 0;
+      bulkMoveBtn.addEventListener("click", () => {
+        state.bulkMoveOpen = !state.bulkMoveOpen;
+        renderFavoritePdfs(container);
+      });
+
+      const bulkDelBtn = document.createElement("button");
+      bulkDelBtn.type = "button";
+      bulkDelBtn.className = "ctm-danger-btn";
+      bulkDelBtn.textContent = "🗑️削除";
+      bulkDelBtn.disabled = selectedIds.length === 0;
+      bulkDelBtn.addEventListener("click", () => {
+        selectedIds.forEach((id) => {
+          try {
+            window.AndroidTactBridge.removeFavoritePdf(id);
+          } catch (_) {
+          }
+          delete state.selectedPdfIds[id];
+        });
+        state.bulkMoveOpen = false;
+        renderFavoritePdfs(container);
+      });
+
+      const exitBtn = document.createElement("button");
+      exitBtn.type = "button";
+      exitBtn.className = "ctm-icon-btn";
+      exitBtn.textContent = "完了";
+      exitBtn.addEventListener("click", () => {
+        state.pdfSelectMode = false;
+        state.selectedPdfIds = {};
+        state.bulkMoveOpen = false;
+        renderFavoritePdfs(container);
+      });
+
+      rightGroup.appendChild(bulkMoveBtn);
+      rightGroup.appendChild(bulkDelBtn);
+      rightGroup.appendChild(exitBtn);
+
+      bulkBar.appendChild(leftGroup);
+      bulkBar.appendChild(rightGroup);
+    }
+    container.appendChild(bulkBar);
+
+    // 一括移動パネル（選択モードで「📁移動」を押したとき）
+    if (state.pdfSelectMode && state.bulkMoveOpen && selectedIds.length > 0) {
+      const bulkMoveCard = document.createElement("div");
+      bulkMoveCard.className = "ctm-settings-card";
+      bulkMoveCard.innerHTML = `<p class="ctm-settings-title">${selectedIds.length}件の資料をまとめて移動</p>`;
+
+      const moveBox = document.createElement("div");
+      moveBox.className = "ctm-move-box";
+      moveBox.style.marginTop = "6px";
+      moveBox.style.borderTop = "none";
+      moveBox.style.paddingTop = "0";
+
+      const select = document.createElement("select");
+      select.className = "ctm-select";
+      candidateFolders.forEach((cand) => {
+        const opt = document.createElement("option");
+        opt.value = cand;
+        opt.textContent = cand;
+        select.appendChild(opt);
+      });
+
+      const row1 = document.createElement("div");
+      row1.className = "ctm-move-row";
+      const applySelectBtn = document.createElement("button");
+      applySelectBtn.type = "button";
+      applySelectBtn.className = "ctm-primary-btn";
+      applySelectBtn.textContent = "一括移動";
+      applySelectBtn.addEventListener("click", () => {
+        selectedIds.forEach((id) => {
+          try {
+            window.AndroidTactBridge.updateFavoritePdfFolder(id, select.value);
+          } catch (_) {
+          }
+        });
+        state.selectedPdfIds = {};
+        state.bulkMoveOpen = false;
+        state.pdfSelectMode = false;
+        renderFavoritePdfs(container);
+      });
+      row1.appendChild(select);
+      row1.appendChild(applySelectBtn);
+
+      const row2 = document.createElement("div");
+      row2.className = "ctm-move-row";
+      const customInput = document.createElement("input");
+      customInput.type = "text";
+      customInput.className = "ctm-move-input";
+      customInput.placeholder = "新しいフォルダ名を入力（例: テスト対策）";
+      const createBtn = document.createElement("button");
+      createBtn.type = "button";
+      createBtn.className = "ctm-icon-btn";
+      createBtn.textContent = "作成して移動";
+      createBtn.addEventListener("click", () => {
+        const val = customInput.value.trim();
+        if (!val) return;
+        selectedIds.forEach((id) => {
+          try {
+            window.AndroidTactBridge.updateFavoritePdfFolder(id, val);
+          } catch (_) {
+          }
+        });
+        state.selectedPdfIds = {};
+        state.bulkMoveOpen = false;
+        state.pdfSelectMode = false;
+        renderFavoritePdfs(container);
+      });
+      row2.appendChild(customInput);
+      row2.appendChild(createBtn);
+
+      moveBox.appendChild(row1);
+      moveBox.appendChild(row2);
+      bulkMoveCard.appendChild(moveBox);
+      container.appendChild(bulkMoveCard);
+    }
+
+    targetFolders.forEach((fname) => {
+      const itemsInFolder = list.filter((it) => ((it.folderName || "未分類").trim() || "未分類") === fname);
+      if (itemsInFolder.length === 0) return;
+
+      const heading = document.createElement("div");
+      heading.className = "ctm-folder-heading";
+      heading.textContent = `📁 ${fname} (${itemsInFolder.length})`;
+      container.appendChild(heading);
+
+      itemsInFolder.forEach((item) => {
+        const isChecked = Boolean(state.selectedPdfIds[item.id]);
+        const card = document.createElement("div");
+        card.className = "ctm-card ctm-level-normal";
+
+        if (state.pdfSelectMode) {
+          const cb = document.createElement("input");
+          cb.type = "checkbox";
+          cb.className = "ctm-check";
+          cb.checked = isChecked;
+          cb.setAttribute("aria-label", `${item.fileName} を選択`);
+          cb.addEventListener("change", () => {
+            if (cb.checked) {
+              state.selectedPdfIds[item.id] = true;
+            } else {
+              delete state.selectedPdfIds[item.id];
+            }
+            renderFavoritePdfs(container);
+          });
+          card.appendChild(cb);
+        }
+
+        const body = document.createElement("div");
+        body.className = "ctm-card-body";
+
+        const meta = document.createElement("div");
+        meta.className = "ctm-card-meta";
+        const pill = document.createElement("span");
+        pill.className = "ctm-type-pill ctm-type-submitted";
+        pill.textContent = "オフラインPDF";
+        meta.appendChild(pill);
+
+        if (item.sizeBytes) {
+          const sz = document.createElement("span");
+          sz.className = "ctm-course-name";
+          sz.textContent = formatFileSize(item.sizeBytes);
+          meta.appendChild(sz);
+        }
+
+        const titleBtn = document.createElement("a");
+        titleBtn.className = "ctm-task-title";
+        titleBtn.href = "#";
+        titleBtn.textContent = item.fileName || "document.pdf";
+        titleBtn.addEventListener("click", (e) => {
+          e.preventDefault();
+          if (state.pdfSelectMode) {
+            if (state.selectedPdfIds[item.id]) {
+              delete state.selectedPdfIds[item.id];
+            } else {
+              state.selectedPdfIds[item.id] = true;
+            }
+            renderFavoritePdfs(container);
+            return;
+          }
+          try {
+            window.AndroidTactBridge.openFavoritePdf(item.id);
+          } catch (_) {
+          }
+        });
+
+        const bottomRow = document.createElement("div");
+        bottomRow.className = "ctm-due-row";
+
+        const savedLabel = document.createElement("span");
+        savedLabel.className = "ctm-due-date";
+        savedLabel.textContent = item.savedAt ? `保存: ${formatDateTime(item.savedAt)}` : "保存済み";
+
+        const actions = document.createElement("div");
+        actions.className = "ctm-card-actions";
+
+        const moveBtn = document.createElement("button");
+        moveBtn.type = "button";
+        moveBtn.className = "ctm-icon-btn";
+        moveBtn.textContent = state.editingPdfFolderId === item.id ? "閉じる" : "📁移動";
+        moveBtn.addEventListener("click", () => {
+          state.editingPdfFolderId = state.editingPdfFolderId === item.id ? null : item.id;
+          renderFavoritePdfs(container);
+        });
+
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "ctm-icon-btn";
+        delBtn.textContent = "削除";
+        delBtn.addEventListener("click", () => {
+          try {
+            window.AndroidTactBridge.removeFavoritePdf(item.id);
+          } catch (_) {
+          }
+          renderFavoritePdfs(container);
+        });
+
+        actions.appendChild(moveBtn);
+        actions.appendChild(delBtn);
+
+        bottomRow.appendChild(savedLabel);
+        bottomRow.appendChild(actions);
+
+        body.appendChild(meta);
+        body.appendChild(titleBtn);
+        body.appendChild(bottomRow);
+
+        // フォルダ移動インラインエディタ
+        if (state.editingPdfFolderId === item.id) {
+          const moveBox = document.createElement("div");
+          moveBox.className = "ctm-move-box";
+
+          const select = document.createElement("select");
+          select.className = "ctm-select";
+          candidateFolders.forEach((cand) => {
+            const opt = document.createElement("option");
+            opt.value = cand;
+            opt.textContent = cand;
+            if (cand === fname) opt.selected = true;
+            select.appendChild(opt);
+          });
+
+          const row1 = document.createElement("div");
+          row1.className = "ctm-move-row";
+          const applySelectBtn = document.createElement("button");
+          applySelectBtn.type = "button";
+          applySelectBtn.className = "ctm-primary-btn";
+          applySelectBtn.textContent = "移動";
+          applySelectBtn.addEventListener("click", () => {
+            try {
+              window.AndroidTactBridge.updateFavoritePdfFolder(item.id, select.value);
+            } catch (_) {
+            }
+            state.editingPdfFolderId = null;
+            renderFavoritePdfs(container);
+          });
+          row1.appendChild(select);
+          row1.appendChild(applySelectBtn);
+
+          const row2 = document.createElement("div");
+          row2.className = "ctm-move-row";
+          const customInput = document.createElement("input");
+          customInput.type = "text";
+          customInput.className = "ctm-move-input";
+          customInput.placeholder = "新しいフォルダ名を入力（例: テスト対策）";
+          const createBtn = document.createElement("button");
+          createBtn.type = "button";
+          createBtn.className = "ctm-icon-btn";
+          createBtn.textContent = "作成して移動";
+          createBtn.addEventListener("click", () => {
+            const val = customInput.value.trim();
+            if (!val) return;
+            try {
+              window.AndroidTactBridge.updateFavoritePdfFolder(item.id, val);
+            } catch (_) {
+            }
+            state.editingPdfFolderId = null;
+            renderFavoritePdfs(container);
+          });
+          row2.appendChild(customInput);
+          row2.appendChild(createBtn);
+
+          moveBox.appendChild(row1);
+          moveBox.appendChild(row2);
+          body.appendChild(moveBox);
+        }
+
+        card.appendChild(body);
+        container.appendChild(card);
+      });
+    });
+  }
+
+  function renderNotifySettings(container) {
+    container.innerHTML = "";
+
+    // 0. 通知権限がオフなら再許可バナー、新バージョンがあれば更新バナーを最上部に表示
+    const updateBanner = createUpdateBannerIfNeeded();
+    if (updateBanner) {
+      container.appendChild(updateBanner);
+    }
+    const permBanner = createPermissionBannerIfNeeded();
+    if (permBanner) {
+      container.appendChild(permBanner);
+    }
+
+    // 0.5. テーマ設定（ライト / ダーク / 端末に合わせる）
+    const themeCard = document.createElement("div");
+    themeCard.className = "ctm-settings-card";
+    themeCard.innerHTML = `
+      <div class="ctm-settings-row">
+        <div>
+          <p class="ctm-settings-title">テーマ（ダークモード）</p>
+          <p class="ctm-settings-desc">課題一覧・設定パネルの表示テーマを切り替えます。</p>
+        </div>
+        <select class="ctm-select" id="ctm-theme-select">
+          <option value="auto" ${state.notifySettings.themeMode === "auto" ? "selected" : ""}>自動（端末設定）</option>
+          <option value="light" ${state.notifySettings.themeMode === "light" ? "selected" : ""}>ライト</option>
+          <option value="dark" ${state.notifySettings.themeMode === "dark" ? "selected" : ""}>ダーク</option>
+        </select>
+      </div>
+    `;
+    container.appendChild(themeCard);
+    themeCard.querySelector("#ctm-theme-select").addEventListener("change", (e) => {
+      state.notifySettings.themeMode = e.target.value;
+      saveNotifySettings();
+      applyTheme();
+    });
+
+    // 0.6. アプリアイコン切替（Android アプリ内のみ）
+    if (window.AndroidTactBridge && typeof window.AndroidTactBridge.setAppIcon === "function") {
+      let currentIcon = "light";
+      try {
+        currentIcon = window.AndroidTactBridge.getAppIcon() || "light";
+      } catch (_) {
+        currentIcon = "light";
+      }
+      const iconCard = document.createElement("div");
+      iconCard.className = "ctm-settings-card";
+      iconCard.innerHTML = `
+        <p class="ctm-settings-title">アプリアイコン</p>
+        <p class="ctm-settings-desc">ホーム画面のアイコンを白・黒から選べます（反映に数秒かかることがあります）。</p>
+        <div class="ctm-icon-option-row">
+          <button type="button" class="ctm-icon-option ${currentIcon === "light" ? "ctm-selected" : ""}" data-icon="light">
+            <span class="ctm-icon-preview ctm-icon-preview-light">T</span>
+            <span>白（デフォルト）</span>
+          </button>
+          <button type="button" class="ctm-icon-option ${currentIcon === "dark" ? "ctm-selected" : ""}" data-icon="dark">
+            <span class="ctm-icon-preview ctm-icon-preview-dark">T</span>
+            <span>黒</span>
+          </button>
+        </div>
+      `;
+      container.appendChild(iconCard);
+      iconCard.querySelectorAll(".ctm-icon-option").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const mode = btn.getAttribute("data-icon");
+          try {
+            window.AndroidTactBridge.setAppIcon(mode);
+          } catch (_) {
+            // 無視
+          }
+          renderNotifySettings(container);
+        });
+      });
+    }
+
+    // Android アプリ以外の環境（Userscript等）では通知設定セクションは省略
+    if (!window.AndroidTactBridge) {
+      return;
+    }
+
+    // 1. 通知全体の ON / OFF + 現在の予約件数
+    const toggleCard = document.createElement("div");
+    toggleCard.className = "ctm-settings-card";
+    toggleCard.innerHTML = `
+      <div class="ctm-settings-row">
+        <div>
+          <p class="ctm-settings-title">締切リマインド通知</p>
+          <p class="ctm-settings-desc" id="ctm-scheduled-summary">現在の予約件数: ${state.scheduledCount}件</p>
+        </div>
+        <input type="checkbox" class="ctm-check" id="ctm-notify-enabled" ${state.notifySettings.enabled ? "checked" : ""} />
+      </div>
+    `;
+    container.appendChild(toggleCard);
+
+    toggleCard.querySelector("#ctm-notify-enabled").addEventListener("change", (e) => {
+      state.notifySettings.enabled = e.target.checked;
+      saveNotifySettings();
+      syncNotificationsToNative();
+      renderNotifySettings(container);
+    });
+
+    // 1.5. 新着課題通知の ON / OFF
+    const newAsgnCard = document.createElement("div");
+    newAsgnCard.className = "ctm-settings-card";
+    newAsgnCard.innerHTML = `
+      <div class="ctm-settings-row">
+        <div>
+          <p class="ctm-settings-title">新着課題の通知</p>
+          <p class="ctm-settings-desc">バックグラウンド同期（6時間おき）で新しい課題が見つかったときに通知します。</p>
+        </div>
+        <input type="checkbox" class="ctm-check" id="ctm-notify-new-asgn" ${state.notifySettings.notifyNewAssignments ? "checked" : ""} />
+      </div>
+    `;
+    container.appendChild(newAsgnCard);
+
+    newAsgnCard.querySelector("#ctm-notify-new-asgn").addEventListener("change", (e) => {
+      state.notifySettings.notifyNewAssignments = e.target.checked;
+      saveNotifySettings();
+      syncNotificationsToNative();
+      renderNotifySettings(container);
+    });
+
+    // 1.6. バックグラウンド定期同期の間隔設定
+    const syncCard = document.createElement("div");
+    syncCard.className = "ctm-settings-card";
+    const optionsHtml = SYNC_INTERVAL_OPTIONS.map(
+      (opt) =>
+        `<option value="${opt.hours}" ${state.notifySettings.syncIntervalHours === opt.hours ? "selected" : ""}>${opt.label}</option>`
+    ).join("");
+    syncCard.innerHTML = `
+      <div class="ctm-settings-row">
+        <div>
+          <p class="ctm-settings-title">バックグラウンド同期の間隔</p>
+          <p class="ctm-settings-desc">アプリを閉じている間に裏で TACT を確認する頻度です。</p>
+        </div>
+        <select class="ctm-select" id="ctm-sync-interval-select">${optionsHtml}</select>
+      </div>
+    `;
+    container.appendChild(syncCard);
+
+    syncCard.querySelector("#ctm-sync-interval-select").addEventListener("change", (e) => {
+      const hours = parseInt(e.target.value, 10);
+      if (!Number.isFinite(hours) || hours < 0) return;
+      state.notifySettings.syncIntervalHours = hours;
+      saveNotifySettings();
+      syncNotificationsToNative();
+      renderNotifySettings(container);
+    });
+
+    // 2. プリセット選択 + カスタムチップ
+    const timingCard = document.createElement("div");
+    timingCard.className = "ctm-settings-card";
+    timingCard.innerHTML = `
+      <p class="ctm-settings-title">通知するタイミング（複数選択可）</p>
+      <p class="ctm-settings-desc">タップで ON / OFF を切り替えられます。</p>
+      <div class="ctm-chip-grid" id="ctm-preset-chips"></div>
+    `;
+    container.appendChild(timingCard);
+
+    const chipGrid = timingCard.querySelector("#ctm-preset-chips");
+    const presetSet = new Set(PRESET_OFFSETS.map((p) => p.minutes));
+    const currentSet = new Set(state.notifySettings.offsetsMinutes);
+
+    PRESET_OFFSETS.forEach((preset) => {
+      const isOn = currentSet.has(preset.minutes);
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = `ctm-chip${isOn ? " ctm-chip-on" : ""}`;
+      chip.textContent = `${isOn ? "✓ " : ""}${preset.label}`;
+      chip.addEventListener("click", () => {
+        if (currentSet.has(preset.minutes)) {
+          state.notifySettings.offsetsMinutes = state.notifySettings.offsetsMinutes.filter(
+            (m) => m !== preset.minutes
+          );
+        } else {
+          state.notifySettings.offsetsMinutes = [
+            ...state.notifySettings.offsetsMinutes,
+            preset.minutes,
+          ].sort((a, b) => b - a);
+        }
+        saveNotifySettings();
+        syncNotificationsToNative();
+        renderNotifySettings(container);
+      });
+      chipGrid.appendChild(chip);
+    });
+
+    // プリセット以外のカスタム時間をチップ表示（タップで削除）
+    state.notifySettings.offsetsMinutes
+      .filter((m) => !presetSet.has(m))
+      .sort((a, b) => b - a)
+      .forEach((mins) => {
+        const chip = document.createElement("button");
+        chip.type = "button";
+        chip.className = "ctm-chip ctm-chip-on";
+        chip.innerHTML = `<span>✓ ${formatOffsetLabel(mins)}</span><span class="ctm-chip-remove">×</span>`;
+        chip.addEventListener("click", () => {
+          state.notifySettings.offsetsMinutes = state.notifySettings.offsetsMinutes.filter(
+            (m) => m !== mins
+          );
+          saveNotifySettings();
+          syncNotificationsToNative();
+          renderNotifySettings(container);
+        });
+        chipGrid.appendChild(chip);
+      });
+
+    // 3. カスタムタイミング追加フォーム
+    const customCard = document.createElement("div");
+    customCard.className = "ctm-settings-card";
+    customCard.innerHTML = `
+      <p class="ctm-settings-title">カスタム時間を追加</p>
+      <p class="ctm-settings-desc">例：「2時間前」「45分前」「2日前」など自由に設定できます。</p>
+      <div class="ctm-custom-form">
+        <input type="number" min="1" max="999" value="2" class="ctm-input" id="ctm-custom-val" />
+        <select class="ctm-select" id="ctm-custom-unit">
+          <option value="60">時間前</option>
+          <option value="1">分前</option>
+          <option value="1440">日前</option>
+        </select>
+        <button type="button" class="ctm-primary-btn" id="ctm-custom-add">追加</button>
+      </div>
+    `;
+    container.appendChild(customCard);
+
+    customCard.querySelector("#ctm-custom-add").addEventListener("click", () => {
+      const val = parseInt(customCard.querySelector("#ctm-custom-val").value, 10);
+      const unit = parseInt(customCard.querySelector("#ctm-custom-unit").value, 10);
+      if (!Number.isFinite(val) || val <= 0) return;
+      const totalMinutes = val * unit;
+      if (!state.notifySettings.offsetsMinutes.includes(totalMinutes)) {
+        state.notifySettings.offsetsMinutes = [
+          ...state.notifySettings.offsetsMinutes,
+          totalMinutes,
+        ].sort((a, b) => b - a);
+        state.notifySettings.enabled = true;
+        saveNotifySettings();
+        syncNotificationsToNative();
+      }
+      renderNotifySettings(container);
+    });
+
+    // 4. テスト通知ボタン
+    const testCard = document.createElement("div");
+    testCard.className = "ctm-settings-card";
+    testCard.innerHTML = `
+      <div class="ctm-settings-row">
+        <div>
+          <p class="ctm-settings-title">通知の動作確認</p>
+          <p class="ctm-settings-desc">現在の予約件数をテスト通知で確認します。</p>
+        </div>
+        <button type="button" class="ctm-primary-btn" id="ctm-settings-test-btn">テスト送信</button>
+      </div>
+    `;
+    container.appendChild(testCard);
+
+    testCard.querySelector("#ctm-settings-test-btn").addEventListener("click", () => {
+      try {
+        window.AndroidTactBridge.sendTestNotification();
+      } catch (_) {
+        // 無視
+      }
+    });
+
+    // 5. アプリのアップデート確認カード
+    if (typeof window.AndroidTactBridge.checkForUpdate === "function") {
+      let currentVer = "";
+      try {
+        currentVer = window.AndroidTactBridge.getAppVersion() || "";
+      } catch (_) {
+        currentVer = "";
+      }
+      const hasNew = Boolean(state.updateInfo && state.updateInfo.hasUpdate);
+      const updateCard = document.createElement("div");
+      updateCard.className = "ctm-settings-card";
+      updateCard.innerHTML = `
+        <div class="ctm-settings-row">
+          <div>
+            <p class="ctm-settings-title">アプリのアップデート</p>
+            <p class="ctm-settings-desc" id="ctm-update-status-desc">${
+              state.updateStatusText || (currentVer ? `現在のバージョン: v${currentVer}` : "最新バージョンを確認します")
+            }</p>
+          </div>
+          ${
+            hasNew
+              ? `<button type="button" class="ctm-primary-btn" id="ctm-card-download-update-btn">v${state.updateInfo.latestVersion} に更新</button>`
+              : `<button type="button" class="ctm-primary-btn" id="ctm-check-update-btn">確認する</button>`
+          }
+        </div>
+      `;
+      container.appendChild(updateCard);
+
+      const dlBtn = updateCard.querySelector("#ctm-card-download-update-btn");
+      if (dlBtn && hasNew) {
+        dlBtn.addEventListener("click", () => {
+          try {
+            window.AndroidTactBridge.downloadAndInstallUpdate(
+              state.updateInfo.downloadUrl,
+              state.updateInfo.latestVersion
+            );
+          } catch (_) {
+          }
+        });
+      }
+
+      const checkBtn = updateCard.querySelector("#ctm-check-update-btn");
+      if (checkBtn) {
+        checkBtn.addEventListener("click", () => {
+          state.updateStatusText = "最新バージョンを確認しています...";
+          renderNotifySettings(container);
+          try {
+            window.AndroidTactBridge.checkForUpdate(false);
+          } catch (_) {
+            state.updateStatusText = "確認に失敗しました";
+            renderNotifySettings(container);
+          }
+        });
+      }
+    }
+  }
+
+  function syncNotificationsToNative() {
+    if (!window.AndroidTactBridge) return;
+    try {
+      const now = Date.now();
+      const pending = state.tasks
+        .filter((t) => !isTaskDone(t) && t.dueMs > now)
+        .map((t) => ({
+          id: t.id,
+          title: t.title,
+          courseTitle: t.courseTitle,
+          type: t.type,
+          dueMs: t.dueMs,
+          url: t.url,
+        }));
+      const offsets = state.notifySettings.enabled ? state.notifySettings.offsetsMinutes : [];
+      if (typeof window.AndroidTactBridge.syncSiteNames === "function") {
+        const siteNames = {};
+        Object.values(state.sites).forEach((s) => {
+          if (s && s.id && s.title) siteNames[s.id] = s.title;
+        });
+        window.AndroidTactBridge.syncSiteNames(JSON.stringify(siteNames));
+      }
+      if (typeof window.AndroidTactBridge.setNotifyNewAssignments === "function") {
+        window.AndroidTactBridge.setNotifyNewAssignments(
+          Boolean(state.notifySettings.notifyNewAssignments)
+        );
+      }
+      if (typeof window.AndroidTactBridge.setBackgroundSyncIntervalHours === "function") {
+        window.AndroidTactBridge.setBackgroundSyncIntervalHours(
+          Number(state.notifySettings.syncIntervalHours)
+        );
+      }
+      if (typeof window.AndroidTactBridge.syncTasksWithSettings === "function") {
+        state.scheduledCount = window.AndroidTactBridge.syncTasksWithSettings(
+          JSON.stringify(pending),
+          JSON.stringify(offsets)
+        );
+      } else if (typeof window.AndroidTactBridge.syncTasks === "function") {
+        state.scheduledCount = window.AndroidTactBridge.syncTasks(JSON.stringify(pending));
+      }
+    } catch (_) {
+      // ブリッジ呼び出し失敗時は無視
+    }
+  }
+
+  // =========================================================
+  // 講義資料一覧の左端に ☆ / ★ ボタンを配置 (Android アプリ内のみ)
+  // =========================================================
+  function getSavedFavoriteUrlSet() {
+    const set = new Set();
+    if (!window.AndroidTactBridge || typeof window.AndroidTactBridge.getFavoritePdfs !== "function") {
+      return set;
+    }
+    try {
+      const list = JSON.parse(window.AndroidTactBridge.getFavoritePdfs() || "[]");
+      if (Array.isArray(list)) {
+        list.forEach((it) => {
+          if (it && it.sourceUrl) set.add(it.sourceUrl);
+        });
+      }
+    } catch (_) {
+    }
+    return set;
+  }
+
+  function injectResourceStarButtons() {
+    if (!window.AndroidTactBridge || typeof window.AndroidTactBridge.savePdfFromUrl !== "function") {
+      return;
+    }
+    const savedUrls = getSavedFavoriteUrlSet();
+    const links = document.querySelectorAll('a[href*="/access/content/"]');
+
+    links.forEach((link) => {
+      if (link.closest("#ctm-sheet")) return;
+      const rawHref = link.getAttribute("href");
+      if (!rawHref) return;
+
+      let absUrl = "";
+      try {
+        absUrl = new URL(rawHref, location.href).href;
+      } catch (_) {
+        return;
+      }
+
+      // フォルダリンク（末尾が /）やテキストが空のリンクは対象外
+      if (absUrl.endsWith("/")) return;
+      const labelText = (link.textContent || "").replace(/\s+/g, " ").trim();
+      if (!labelText) return;
+
+      // すでに星ボタンが付いていれば状態だけ最新化
+      const prev = link.previousElementSibling;
+      if (prev && prev.classList.contains("ctm-star-btn")) {
+        if (!prev.classList.contains("ctm-star-loading")) {
+          const isSaved = savedUrls.has(absUrl);
+          prev.classList.toggle("ctm-star-saved", isSaved);
+          prev.textContent = isSaved ? "★" : "☆";
+        }
+        return;
+      }
+
+      const isSaved = savedUrls.has(absUrl);
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `ctm-star-btn${isSaved ? " ctm-star-saved" : ""}`;
+      btn.setAttribute("data-ctm-pdf-url", absUrl);
+      btn.setAttribute("aria-label", `${labelText} をオフライン保存`);
+      btn.textContent = isSaved ? "★" : "☆";
+
+      btn.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+
+        if (btn.classList.contains("ctm-star-loading")) return;
+
+        if (btn.classList.contains("ctm-star-saved")) {
+          // 保存済み → お気に入り解除
+          try {
+            window.AndroidTactBridge.removeFavoritePdfByUrl(absUrl);
+          } catch (_) {
+          }
+          btn.classList.remove("ctm-star-saved");
+          btn.textContent = "☆";
+          return;
+        }
+
+        // 未保存 → バックグラウンドで取得＆PDF検証して保存
+        btn.classList.add("ctm-star-loading");
+        btn.textContent = "⏳";
+        const fileName = labelText.endsWith(".pdf") ? labelText : `${labelText}.pdf`;
+        try {
+          window.AndroidTactBridge.savePdfFromUrl(absUrl, fileName);
+        } catch (_) {
+          btn.classList.remove("ctm-star-loading");
+          btn.textContent = "☆";
+        }
+      });
+
+      link.parentNode.insertBefore(btn, link);
+    });
+  }
+
+  function applyAllUI() {
+    ensureUI();
+    applyTheme();
+    highlightCourseLists();
+    injectResourceStarButtons();
+    updateFab();
+    syncNotificationsToNative();
+    if (state.isOpen) {
+      renderTaskList();
+    }
+  }
+
+  // =========================================================
+  // DOM 変化の監視 (モバイルドロワー開閉時に即座に色付け)
+  // =========================================================
+  function observeCourseDrawer() {
+    let timer = null;
+    const observer = new MutationObserver(() => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        highlightCourseLists();
+        injectResourceStarButtons();
+      }, 150);
+    });
+    observer.observe(document.body, {
+      childList: true,
+      subtree: true,
+    });
+  }
+
+  // ネイティブ側から PDF 直接保存の結果を受け取るコールバック
+  window.__CTM_ON_PDF_SAVE_RESULT__ = function (url, success) {
+    const buttons = document.querySelectorAll(".ctm-star-btn");
+    buttons.forEach((btn) => {
+      if (btn.getAttribute("data-ctm-pdf-url") !== url) return;
+      btn.classList.remove("ctm-star-loading");
+      if (success) {
+        btn.classList.add("ctm-star-saved");
+        btn.textContent = "★";
+      } else {
+        btn.classList.remove("ctm-star-saved");
+        btn.textContent = "☆";
+      }
+    });
+    if (state.isOpen && state.activeTab === "pdfs") {
+      renderTaskList();
+    }
+  };
+
+  // ネイティブ側から通知権限の変更を受け取ったときに UI を即座に再描画
+  window.__CTM_ON_PERMISSION_CHANGED__ = function () {
+    if (state.isOpen) {
+      renderTaskList();
+    }
+  };
+
+  // ネイティブ側からアップデート確認結果を受け取るコールバック
+  window.__CTM_ON_UPDATE_RESULT__ = function (jsonStr, silent) {
+    try {
+      const info = JSON.parse(jsonStr);
+      state.updateInfo = info;
+      if (info.hasUpdate) {
+        state.updateStatusText = `新しいバージョン v${info.latestVersion} が利用可能です！`;
+      } else if (info.errorMessage) {
+        state.updateStatusText = silent ? "" : info.errorMessage;
+      } else {
+        state.updateStatusText = `最新バージョン（v${info.currentVersion}）をお使いです`;
+      }
+      if (state.isOpen) {
+        renderTaskList();
+      }
+    } catch (_) {
+      // 無視
+    }
+  };
+
+  // =========================================================
+  // 初期化エントリポイント
+  // =========================================================
+  function init() {
+    injectStyleIfNeeded();
+    ensureUI();
+    applyTheme();
+    observeCourseDrawer();
+    loadAllData(false);
+
+    // Android アプリ内では起動時に1回だけ最新バージョンを静かにチェック
+    if (
+      !state.updateCheckedOnce &&
+      window.AndroidTactBridge &&
+      typeof window.AndroidTactBridge.checkForUpdate === "function"
+    ) {
+      state.updateCheckedOnce = true;
+      setTimeout(() => {
+        try {
+          window.AndroidTactBridge.checkForUpdate(true);
+        } catch (_) {
+          // 無視
+        }
+      }, 2500);
+    }
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", init);
+  } else {
+    init();
+  }
+})();

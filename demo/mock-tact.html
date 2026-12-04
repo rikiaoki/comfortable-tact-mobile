@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TACT モバイル表示モック (動作検証用)</title>
+  <style>
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Noto Sans JP", sans-serif;
+      background: #f3f4f6;
+      color: #111827;
+    }
+    header {
+      background: #005b3f;
+      color: #fff;
+      padding: 14px 16px;
+      font-weight: 700;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    main {
+      max-width: 480px;
+      margin: 0 auto;
+      padding: 16px;
+    }
+    h2 {
+      font-size: 15px;
+      margin: 0 0 10px;
+      color: #374151;
+    }
+    ul.site-list {
+      list-style: none;
+      padding: 0;
+      margin: 0;
+      background: #fff;
+      border-radius: 12px;
+      overflow: hidden;
+      border: 1px solid #e5e7eb;
+    }
+    ul.site-list li {
+      border-bottom: 1px solid #e5e7eb;
+    }
+    ul.site-list li:last-child {
+      border-bottom: none;
+    }
+    ul.site-list a {
+      display: block;
+      padding: 14px 16px;
+      color: #111827;
+      text-decoration: none;
+      font-weight: 600;
+    }
+    .note {
+      margin-top: 14px;
+      font-size: 12px;
+      color: #6b7280;
+      line-height: 1.6;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <span>TACT (モック画面)</span>
+    <span style="font-size: 12px; opacity: 0.85;">モバイル幅テスト</span>
+  </header>
+  <main>
+    <h2>お気に入り科目一覧</h2>
+    <ul class="site-list" data-ctm-course-list>
+      <li class="fav-sites-entry"><a href="/portal/site/CS101" data-site-id="CS101">情報工学概論</a></li>
+      <li class="fav-sites-entry"><a href="/portal/site/MATH202" data-site-id="MATH202">線形代数学 II</a></li>
+      <li class="fav-sites-entry"><a href="/portal/site/ENG105" data-site-id="ENG105">学術英語コミュニケーション</a></li>
+      <li class="fav-sites-entry"><a href="/portal/site/PHYS110" data-site-id="PHYS110">力学基礎</a></li>
+      <li class="fav-sites-entry"><a href="/portal/site/HIST001" data-site-id="HIST001">現代社会と歴史</a></li>
+    </ul>
+    <p class="note">
+      これはオフラインで色付けと課題一覧UIの動作を確認するためのモックページです。<br />
+      右下の「課題一覧」ボタンをタップすると、ボトムシートが開きます。
+    </p>
+  </main>
+
+  <script>
+    // モック API レスポンス (実際の TACT 上では不要)
+    (function () {
+      const now = Date.now();
+      const H = 60 * 60 * 1000;
+      const D = 24 * H;
+      window.__CTM_MOCK_FETCH__ = async function (path) {
+        if (path.startsWith("/direct/site.json")) {
+          return {
+            site_collection: [
+              { id: "CS101", title: "情報工学概論" },
+              { id: "MATH202", title: "線形代数学 II" },
+              { id: "ENG105", title: "学術英語コミュニケーション" },
+              { id: "PHYS110", title: "力学基礎" },
+              { id: "HIST001", title: "現代社会と歴史" },
+            ],
+          };
+        }
+        if (path.startsWith("/direct/assignment/my.json")) {
+          return {
+            assignment_collection: [
+              {
+                id: "a1",
+                context: "CS101",
+                title: "第5回レポート：データ構造と計算量",
+                dueTime: { time: now + 8 * H },
+              },
+              {
+                id: "a2",
+                context: "MATH202",
+                title: "演習課題 3（固有値と対角化）",
+                dueTime: { time: now + 3 * D },
+              },
+              {
+                id: "a3",
+                context: "ENG105",
+                title: "Essay Draft Submission",
+                dueTime: { time: now + 9 * D },
+              },
+              {
+                id: "a4",
+                context: "PHYS110",
+                title: "実験レポート提出",
+                dueTime: { time: now + 18 * D },
+              },
+            ],
+          };
+        }
+        if (path.includes("/direct/sam_pub/context/CS101")) {
+          return {
+            sam_pub_collection: [
+              {
+                publishedAssessmentId: "q1",
+                title: "第5回 確認小テスト",
+                dueDate: now + 20 * H,
+              },
+            ],
+          };
+        }
+        if (path.includes("/direct/sam_pub/context/MATH202")) {
+          return {
+            sam_pub_collection: [
+              {
+                publishedAssessmentId: "q2",
+                title: "中間理解度チェック",
+                dueDate: now + 4 * D,
+              },
+            ],
+          };
+        }
+        return { sam_pub_collection: [] };
+      };
+    })();
+  </script>
+  <script src="../dist/comfortable-tact.user.js"></script>
+</body>
+</html>
